@@ -38,6 +38,7 @@ TokenCounter = Callable[[str], int]
 
 URL_HELP = "Enter a public GitHub URL such as https://github.com/owner/repo"
 DISK_FULL = "The disk is full. Free some space and try again"
+NOT_FOUND = "Repository not found, or it is private"
 
 _URL_PATTERN = re.compile(
     r"https://github\.com/"
@@ -51,7 +52,15 @@ _SKIPPED_FOLDERS = {
 
 
 class IngestionError(Exception):
-    """A failure whose text is safe and useful to show to the user."""
+    """A failure whose text is safe and useful to show to the user.
+
+    `can_retry` is False when the same request would fail again until the user
+    changes something, such as the URL or a setting.
+    """
+
+    def __init__(self, message: str, can_retry: bool = True) -> None:
+        super().__init__(message)
+        self.can_retry = can_retry
 
 
 class IngestionCancelled(Exception):
@@ -159,7 +168,7 @@ def clone_repo(
             command, as_process=True, env=_git_environment(allowed_protocol), **options
         )
     except GitCommandNotFound as error:
-        raise IngestionError("Git is not installed, or is not on the PATH") from error
+        raise IngestionError("Git is not installed, or is not on the PATH", can_retry=False) from error
 
     process = handle.proc
     deadline = time.monotonic() + settings.clone_timeout_seconds
@@ -178,11 +187,12 @@ def clone_repo(
                 ) from None
 
     if process.returncode != 0:
-        raise IngestionError(_clone_failure_message(stderr.decode("utf-8", "replace")))
+        message = _clone_failure_message(stderr.decode("utf-8", "replace"))
+        raise IngestionError(message, can_retry=message != NOT_FOUND)
 
     with _open_repo(dest) as repo:
         if not repo.head.is_valid():
-            raise IngestionError("This repository has no commits")
+            raise IngestionError("This repository has no commits", can_retry=False)
         return repo.head.commit.hexsha
 
 
@@ -205,7 +215,7 @@ def _clone_failure_message(stderr: str) -> str:
     if "no space left" in text:
         return DISK_FULL
     if any(s in text for s in ("could not read username", "authentication failed", "not found")):
-        return "Repository not found, or it is private"
+        return NOT_FOUND
     if "unable to access" in text or "could not resolve" in text:
         return "Could not reach GitHub. Check your connection and try again"
     return "Cloning failed. Try again"
@@ -301,7 +311,8 @@ class PythonRepoLoader(BaseLoader):
             if len(found) > self.settings.max_python_files:
                 raise IngestionError(
                     f"Found more than {self.settings.max_python_files:,} Python files, "
-                    "which is the limit"
+                    "which is the limit",
+                    can_retry=False,
                 )
 
         files = []
@@ -400,7 +411,9 @@ def split_documents(
         for chunk in splitter.split_documents([document]):
             start = chunk.metadata.pop("start_index")
             if start < position or count_tokens(chunk.page_content) > settings.max_chunk_tokens:
-                raise IngestionError(f"Could not split {document.metadata['path']} safely")
+                raise IngestionError(
+                    f"Could not split {document.metadata['path']} safely", can_retry=False
+                )
             line += text.count("\n", position, start)
             position = start
             chunk.metadata["start_line"] = line
@@ -415,7 +428,8 @@ def check_chunk_limit(count: int, settings: Settings, fraction_done: float = 1.0
         about = "" if fraction_done >= 1 else "about "
         total = round(count / fraction_done)
         raise IngestionError(
-            f"This repository has {about}{total:,} chunks; the limit is {settings.max_chunks:,}"
+            f"This repository has {about}{total:,} chunks; the limit is {settings.max_chunks:,}",
+            can_retry=False,
         )
 
 
@@ -444,5 +458,7 @@ def extract_chunks(
         if on_progress is not None:
             on_progress("split", "Splitting Python files", done, total)
     if files == 0:
-        raise IngestionError(f"No readable Python files found ({loader.skipped} skipped)")
+        raise IngestionError(
+            f"No readable Python files found ({loader.skipped} skipped)", can_retry=False
+        )
     return ExtractResult(chunks, files, loader.skipped)

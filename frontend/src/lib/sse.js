@@ -2,7 +2,19 @@
 // only supports GET, so the stream is read and parsed here.
 
 /** A failure whose message is safe and useful to show to the user. */
-export class RequestError extends Error {}
+export class RequestError extends Error {
+  /** canRetry: could the same request work later? waitSeconds: how much later. */
+  constructor(message, canRetry = true, waitSeconds = 0) {
+    super(message)
+    this.canRetry = canRetry
+    this.waitSeconds = waitSeconds
+  }
+
+  /** From the data of the server's "error" event. */
+  static fromEvent(data) {
+    return new RequestError(data.message, data.can_retry, data.wait_seconds)
+  }
+}
 
 export const UNREACHABLE = 'Could not reach the server. Check that it is running, then try again'
 export const CONNECTION_LOST = 'Connection lost. Try again'
@@ -21,7 +33,7 @@ export async function* postEvents(url, body, signal) {
     if (signal?.aborted) throw error
     throw new RequestError(UNREACHABLE)
   }
-  if (!response.ok) throw new RequestError(await readFailure(response))
+  if (!response.ok) throw await readFailure(response)
 
   try {
     yield* parseEvents(response.body)
@@ -34,11 +46,12 @@ export async function* postEvents(url, body, signal) {
 async function readFailure(response) {
   try {
     const { detail } = await response.json()
-    if (typeof detail === 'string') return detail
+    // The server refused this request, so the same one would be refused again.
+    if (typeof detail === 'string') return new RequestError(detail, false)
   } catch {
     // Not JSON: the development proxy answers like this when FastAPI is off.
   }
-  return UNREACHABLE
+  return new RequestError(UNREACHABLE)
 }
 
 /**

@@ -263,12 +263,34 @@ def waits(monkeypatch):
     return seen
 
 
-def error_of(c, message="q"):
+def caught_from(c, message="q"):
     with pytest.raises(ChatError) as caught:
         c.ask(message)
-    assert "secret detail" not in str(caught.value)
+    return caught.value
+
+
+def error_of(c, message="q"):
+    error = caught_from(c, message)
+    assert "secret detail" not in str(error)
     assert c.service.memory.get("s1", "r1") == []
-    return str(caught.value)
+    return str(error)
+
+
+@pytest.mark.parametrize(
+    ("replies", "can_retry", "wait"),
+    [
+        ([groq_error(401)], False, 0),
+        ([groq_error(413)], False, 0),
+        ([groq_error(404, code="model_not_found")], False, 0),
+        ([groq_error(400)], True, 0),
+        ([groq_error(503)] * 4, True, 0),
+        ([groq_error(429, {"retry-after": "30"})] * 4, True, 30),
+        ([groq_error(429, {"retry-after": "900"})], True, 900),
+    ],
+)
+def test_errors_say_whether_retrying_helps(settings, waits, replies, can_retry, wait):
+    error = caught_from(Chat(settings, replies))
+    assert (error.can_retry, error.wait) == (can_retry, wait)
 
 
 def test_missing_groq_key(settings):

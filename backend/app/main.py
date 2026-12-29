@@ -6,6 +6,7 @@ Run from the backend folder:
 
 import asyncio
 import logging
+import math
 import mimetypes
 import threading
 from collections.abc import AsyncIterator
@@ -33,7 +34,7 @@ from app.schemas import (
     Source,
     TokenEvent,
 )
-from app.vector_store import VectorStore, index_repository
+from app.vector_store import VectorStore, index_repository, lock_database
 
 logger = logging.getLogger("uvicorn.error")
 
@@ -98,7 +99,7 @@ class IngestJobs:
         except IngestionCancelled:
             pass  # nobody is listening any more
         except IngestionError as error:
-            result = ("error", ErrorEvent(message=str(error)))
+            result = ("error", ErrorEvent(message=str(error), can_retry=error.can_retry))
         except Exception as error:
             log_unexpected(error)
             result = ("error", ErrorEvent(message=UNEXPECTED))
@@ -187,13 +188,15 @@ def create_app(
     async def lifespan(app: FastAPI):
         state = app.state
         state.settings = settings or get_settings()
-        state.store = store or await asyncio.to_thread(VectorStore, state.settings)
-        await asyncio.to_thread(state.store.cleanup)
-        state.chat = chat or ChatService(state.settings, state.store)
-        state.jobs = IngestJobs(state.store)
-        yield
-        await asyncio.to_thread(state.jobs.stop_all)
-        state.store.close()
+        # First: cleanup would delete the work of another running server.
+        with lock_database(state.settings):
+            state.store = store or await asyncio.to_thread(VectorStore, state.settings)
+            await asyncio.to_thread(state.store.cleanup)
+            state.chat = chat or ChatService(state.settings, state.store)
+            state.jobs = IngestJobs(state.store)
+            yield
+            await asyncio.to_thread(state.jobs.stop_all)
+            state.store.close()
 
     # The automatic API pages are off: they load scripts from other websites.
     app = FastAPI(lifespan=lifespan, docs_url=None, redoc_url=None, openapi_url=None)
@@ -235,8 +238,14 @@ def create_app(
                 elif name == "sources":
                     data = [Source(**source) for source in data]
                 yield ServerSentEvent(event=name, data=data)
-        except (ChatError, IngestionError) as error:  # the latter: model download
-            yield ServerSentEvent(event="error", data=ErrorEvent(message=str(error)))
+        except ChatError as error:
+            data = ErrorEvent(
+                message=str(error), can_retry=error.can_retry, wait_seconds=math.ceil(error.wait)
+            )
+            yield ServerSentEvent(event="error", data=data)
+        except IngestionError as error:  # the model could not be downloaded
+            data = ErrorEvent(message=str(error), can_retry=error.can_retry)
+            yield ServerSentEvent(event="error", data=data)
         except Exception as error:
             log_unexpected(error)
             yield ServerSentEvent(event="error", data=ErrorEvent(message=UNEXPECTED))

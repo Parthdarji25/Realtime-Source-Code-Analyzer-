@@ -2,18 +2,23 @@
 
 Each version of a repo gets its own Chroma collection. A collection is used
 only once it is marked complete, so a failed or interrupted build can never
-damage the index that is already in use.
+damage the index that is already in use. Embedding is the slow part, so every
+build first copies the embeddings of unchanged chunks from earlier versions,
+including unfinished ones.
 """
 
 import errno
 import shutil
 import sqlite3
+import sys
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Any
 
 from app.config import Settings  # first: it sets variables the libraries read
 
@@ -51,6 +56,38 @@ QUERY_PREFIX = "Represent this sentence for searching relevant passages: "
 # How much MMR favors relevance (1) over variety (0). LangChain's default, 0.5,
 # found the right chunk for 8 of 17 test questions; this found it for 14.
 MMR_RELEVANCE = 0.95
+# Copying is quick, so it uses larger batches than embedding does.
+COPY_BATCH_SIZE = 500
+
+
+class DatabaseInUse(Exception):
+    """Another running server already uses this database folder."""
+
+
+@contextmanager
+def lock_database(settings: Settings) -> Iterator[None]:
+    """Allow one server per database folder.
+
+    The operating system releases the lock when the process ends, even after a
+    crash. The empty lock file stays behind and means nothing by itself.
+    """
+    settings.db_dir.mkdir(parents=True, exist_ok=True)
+    with open(settings.db_dir / "server.lock", "a+b") as file:
+        try:
+            if sys.platform == "win32":
+                import msvcrt
+
+                file.seek(0)
+                msvcrt.locking(file.fileno(), msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+
+                fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError:
+            raise DatabaseInUse(
+                "Another copy of this server is already running. Stop it first, or use that one"
+            ) from None
+        yield
 
 
 @dataclass(frozen=True)
@@ -235,7 +272,6 @@ class VectorStore:
         cancel: threading.Event | None = None,
     ) -> IndexInfo:
         """Build a new collection, switch to it, then delete the older ones."""
-        embeddings = self.get_embeddings(on_progress)
         name = f"{ref.repo_id}-{uuid.uuid4().hex[:12]}"
         metadata = {
             "repo_id": ref.repo_id,
@@ -249,58 +285,113 @@ class VectorStore:
             "complete": False,
         }
         try:
-            self._delete_collections(ref.repo_id, keep=lambda m: m["complete"])
-            self._fill_collection(name, metadata, embeddings, extracted, on_progress, cancel)
+            self._fill_collection(name, metadata, extracted.chunks, on_progress, cancel)
             # The switch: from this moment, searches use the new collection.
             metadata |= {"completed_at": time.time_ns(), "complete": True}
             self._client.get_collection(name, embedding_function=None).modify(metadata=metadata)
-        except IngestionCancelled:
-            raise  # leave it incomplete: it is ignored, and removed next time
+        except (IngestionCancelled, IngestionError):
+            raise  # leave it unfinished: it is never searched, only reused
         except Exception as error:
-            self._delete_quietly(name)
             if _is_disk_full(error):
+                self._delete_quietly(name)
                 raise IngestionError(DISK_FULL) from error
             raise IngestionError("Could not build the index. Try again") from error
 
         info = _to_info(name, metadata)
         try:
-            self._delete_collections(ref.repo_id, keep=lambda m: m == metadata)
+            self._delete_collections(ref.repo_id, keep=lambda c: c.name == name)
         except Exception:
             pass  # the new index already works; startup cleanup tries again
         return info
 
-    def _fill_collection(self, name, metadata, embeddings, extracted, on_progress, cancel) -> None:
-        store = Chroma(
-            client=self._client,
-            collection_name=name,
-            embedding_function=embeddings,
-            collection_metadata=metadata,
-            collection_configuration={"hnsw": {"space": "cosine"}},
+    def _fill_collection(self, name, metadata, chunks, on_progress, cancel) -> None:
+        report = on_progress or _ignore_progress
+        saved = self._saved_embeddings(metadata["repo_id"])
+        numbered = list(enumerate(chunks))
+        unchanged = [(i, c) for i, c in numbered if c.page_content in saved]
+        changed = [(i, c) for i, c in numbered if c.page_content not in saved]
+
+        collection = self._client.create_collection(
+            name,
+            metadata=metadata,
+            configuration={"hnsw": {"space": "cosine"}},
+            embedding_function=None,  # the numbers are always given
         )
-        chunks, size = extracted.chunks, self.settings.embedding_batch_size
-        for start in range(0, len(chunks), size):
-            batch = chunks[start : start + size]
-            store.add_documents(batch, ids=[str(start + i) for i in range(len(batch))])
-            if on_progress is not None:
-                on_progress("embed", "Indexing code", start + len(batch), len(chunks))
+
+        def add(batch, vectors) -> None:
+            collection.add(
+                ids=[str(i) for i, _ in batch],
+                embeddings=vectors,
+                documents=[c.page_content for _, c in batch],
+                metadatas=[c.metadata for _, c in batch],  # with today's line numbers
+            )
+
+        def stop_if_cancelled() -> None:
             if cancel is not None and cancel.is_set():
                 raise IngestionCancelled
-        saved = self._client.get_collection(name, embedding_function=None).count()
-        if saved != len(chunks):
-            raise RuntimeError(f"saved {saved} of {len(chunks)} chunks")
+
+        for start in range(0, len(unchanged), COPY_BATCH_SIZE):
+            batch = unchanged[start : start + COPY_BATCH_SIZE]
+            add(batch, [saved[c.page_content] for _, c in batch])
+            stop_if_cancelled()
+        if unchanged:
+            report("unchanged", f"Reusing {len(unchanged):,} unchanged chunks", 1, 1)
+        # Everything useful in earlier unfinished versions is now in this one.
+        self._delete_collections(
+            metadata["repo_id"], keep=lambda c: c.metadata["complete"] or c.name == name
+        )
+
+        if changed:
+            embeddings = self.get_embeddings(on_progress)
+            size = self.settings.embedding_batch_size
+            for start in range(0, len(changed), size):
+                batch = changed[start : start + size]
+                add(batch, embeddings.embed_documents([c.page_content for _, c in batch]))
+                done = len(unchanged) + start + len(batch)
+                report("embed", "Indexing code", done, len(chunks))
+                stop_if_cancelled()
+        if collection.count() != len(chunks):
+            raise RuntimeError(f"saved {collection.count()} of {len(chunks)} chunks")
+
+    def _saved_embeddings(self, repo_id: str) -> dict[str, list[float]]:
+        """Chunk text -> its embedding, from every saved version of one repo.
+
+        The text alone decides the embedding, so moved code can be reused too.
+        """
+        saved: dict[str, list[float]] = {}
+        for collection in self._client.list_collections():
+            m = collection.metadata
+            if m["repo_id"] != repo_id or m["embedding_model"] != self.model_name:
+                continue
+            try:
+                data = self._client.get_collection(collection.name, embedding_function=None).get(
+                    include=["documents", "embeddings"]
+                )
+                saved.update(zip(data["documents"], data["embeddings"], strict=True))
+            except Exception:
+                pass  # damaged by a crash: embed these chunks again
+        return saved
 
     def cleanup(self) -> None:
-        """Run once at startup: remove what a crash may have left behind."""
+        """Run once at startup: remove what a crash may have left behind.
+
+        Unfinished versions stay, so that analyzing the repo again continues
+        from them, unless they were made with another embedding model.
+        """
         delete_leftover_clones(self.settings)
         newest: dict[str, int] = {}
         for collection in self._client.list_collections():
             m = collection.metadata
             newest[m["repo_id"]] = max(newest.get(m["repo_id"], 0), m["completed_at"])
-        for repo_id, completed_at in newest.items():
-            self._delete_collections(
-                repo_id, keep=lambda m: m["complete"] and m["completed_at"] == completed_at
-            )
 
+        def is_useful(collection) -> bool:
+            m = collection.metadata
+            if m["complete"]:
+                return m["completed_at"] == newest[m["repo_id"]]
+            return m["embedding_model"] == self.model_name
+
+        for repo_id in newest:
+            self._delete_collections(repo_id, keep=is_useful)
         self._delete_unused_folders()
 
     def _delete_unused_folders(self) -> None:
@@ -328,9 +419,9 @@ class VectorStore:
             if c.metadata["repo_id"] == repo_id and c.metadata["complete"]
         ]
 
-    def _delete_collections(self, repo_id: str, keep: Callable[[dict], bool]) -> None:
+    def _delete_collections(self, repo_id: str, keep: Callable[[Any], bool]) -> None:
         for collection in self._client.list_collections():
-            if collection.metadata["repo_id"] == repo_id and not keep(dict(collection.metadata)):
+            if collection.metadata["repo_id"] == repo_id and not keep(collection):
                 self._client.delete_collection(collection.name)
 
     def _delete_quietly(self, name: str) -> None:
@@ -390,4 +481,5 @@ def index_repository(
     except IngestionError as error:
         if store.find_index(ref.repo_id) is None:
             raise
-        raise IngestionError(f"{error}. The previous index is still available") from error
+        message = f"{error}. The previous index is still available"
+        raise IngestionError(message, can_retry=error.can_retry) from error

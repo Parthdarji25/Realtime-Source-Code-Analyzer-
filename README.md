@@ -98,10 +98,10 @@ The backend tests take about 2 to 5 minutes. If Vitest says it "failed to find t
 
 ## Good to know
 
-- **Refreshing the page clears the chat.** It also stops a running analysis.
-- **Analyzing the same repository again reuses its index** unless the code has changed.
+- **Refreshing the page clears the chat.** It also stops a running analysis, but the finished part is kept: analyze the repository again to continue.
+- **Analyzing the same repository again reuses its index.** If the code has changed, only new or changed parts are indexed.
 - **Indexes survive a restart; chat history does not.**
-- **Run only one server at a time.** Starting a second one removes unfinished indexes, which breaks an analysis running in the first.
+- **Only one server can run at a time.** A second one stops with "Another copy of this server is already running".
 - To delete all indexes, stop the server and delete `backend/db`.
 
 ## Known limits

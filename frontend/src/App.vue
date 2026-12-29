@@ -7,7 +7,7 @@ import RepoForm from './components/RepoForm.vue'
 import { useChat } from './composables/useChat.js'
 import { useIngest } from './composables/useIngest.js'
 
-const { isRunning, steps, error, repo, analyze, retry } = useIngest()
+const { isRunning, steps, error, canRetry, repo, analyze, retry } = useIngest()
 const { exchanges, isAnswering, send, retry: retryAnswer, newChat } = useChat(repo)
 
 const chatDisabled = computed(() => !repo.value || isRunning.value)
@@ -32,7 +32,14 @@ function askAgain() {
       <p>Index a public GitHub repository, then ask questions about its Python code.</p>
     </header>
     <RepoForm :busy="isRunning" @analyze="analyze" />
-    <IngestProgress :steps="steps" :busy="isRunning" :error="error" :repo="repo" @retry="retry" />
+    <IngestProgress
+      :steps="steps"
+      :busy="isRunning"
+      :error="error"
+      :can-retry="canRetry"
+      :repo="repo"
+      @retry="retry"
+    />
     <section class="chat" aria-labelledby="chat-title">
       <div class="chat-header">
         <h2 id="chat-title">Chat</h2>

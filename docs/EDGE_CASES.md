@@ -1,6 +1,6 @@
 # Edge cases
 
-Status: **All phases built.** An item is "Done" only when its code exists and the named test passes. One case is "Not handled".
+Status: **All phases built.** An item is "Done" only when its code exists and the named test passes. "P" 8 means improvements made after the first version.
 
 Values in `{braces}` are filled in at run time. "P" is the phase that builds the case.
 
@@ -37,10 +37,12 @@ Values in `{braces}` are filled in at run time. "P" is the phase that builds the
 | Case | Expected behavior | User message | Code location | Test name | P | Status |
 |---|---|---|---|---|---|---|
 | Same repo twice | Clone, see that nothing changed, and reuse the index; no new embeddings or duplicate chunks | Using the existing index | `vector_store.find_reusable` | `test_reingest_reuses_index` | 2 | Done |
-| New commit | Build a new index, switch, then delete the old one | Normal progress | `vector_store.build_index` | `test_rebuild_on_new_sha` | 2 | Done |
+| New commit | Build a new index, switch, then delete the old one. Only new or changed chunks are embedded; the rest are copied, with today's line numbers | Reusing {count} unchanged chunks, then normal progress | `vector_store.build_index` | `test_rebuild_on_new_sha`, `test_new_commit_embeds_only_changed_chunks`, `test_reused_index_equals_a_fresh_one` | 2 | Done |
 | Changed embedding model | Rebuild; never search with a different model. Until then the repo counts as not indexed | Normal progress | `vector_store.find_index` | `test_rebuild_on_model_change` | 2 | Done |
-| Failed rebuild | Previous index stays usable | {reason}. The previous index is still available | `vector_store.index_repository` | `test_failed_rebuild_keeps_old_index` | 2 | Done |
-| Crash midway | Incomplete index ignored; it and leftover clones are removed at next startup | None | `vector_store.VectorStore.cleanup` | `test_incomplete_index_ignored_after_restart`, `test_crash_between_switch_and_delete`, `test_startup_cleans_up_and_keeps_index` | 2, 4 | Done |
+| Failed rebuild | Previous index stays usable. The finished part is kept for the next try | {reason}. The previous index is still available | `vector_store.index_repository` | `test_failed_rebuild_keeps_old_index`, `test_failed_build_continues` | 2 | Done |
+| Crash midway | The unfinished index is never searched. It is kept, and analyzing the repo again continues from it. Leftover clones are removed at the next startup | Reusing {count} unchanged chunks | `vector_store.VectorStore.cleanup` | `test_incomplete_index_ignored_after_restart`, `test_interrupted_analysis_continues`, `test_crash_between_switch_and_delete`, `test_startup_cleans_up_and_keeps_index` | 2, 4 | Done |
+| Unfinished index is damaged | Ignore it and embed its chunks again | Normal progress | `vector_store._saved_embeddings` | `test_damaged_unfinished_index_is_ignored` | 8 | Done |
+| Unfinished index made with another embedding model | Never reused; removed at startup | None | `vector_store.VectorStore.cleanup` | `test_cleanup_removes_unfinished_index_of_another_model`, `test_other_models_and_repos_are_not_reused` | 8 | Done |
 | Two ingests at once | Second one is refused | This repository is already being analyzed. Try again when it finishes | `main.IngestJobs` | `test_concurrent_ingest_rejected` | 4 | Done |
 | Disk full | Stop, clean up, keep the old index | The disk is full. Free some space and try again | `ingestion.clone_repo`, `vector_store.build_index` | `test_disk_full`, `test_database_full` | 1, 2 | Done |
 
@@ -85,17 +87,19 @@ Values in `{braces}` are filled in at run time. "P" is the phase that builds the
 | Case | Expected behavior | User message | Code location | Test name | P | Status |
 |---|---|---|---|---|---|---|
 | Double-click | Only one request is sent | Button is disabled | `useIngest.js`, `useChat.js` | `ignores a second submit` | 5, 6 | Done |
-| Refresh or disconnect during ingest | Stop after the current batch, delete the clone, release the lock, leave the index incomplete | None. Analyzing again at once can say it is already being analyzed until the current batch ends, a few seconds later | `main.ingest_events` | `test_ingest_disconnect` | 4 | Done |
+| Refresh or disconnect during ingest | Stop after the current batch, delete the clone, release the lock, keep the finished part for next time | None. Analyzing again at once can say it is already being analyzed until the current batch ends, a few seconds later | `main.ingest_events` | `test_ingest_disconnect`, `test_interrupted_twice_keeps_all_finished_work` | 4 | Done |
 | Refresh or disconnect during chat | Stop generating; do not save the exchange | None | `main.chat_events` | `test_chat_disconnect`, `test_chat_disconnect_while_waiting_for_groq` | 4 | Done |
 | Server stopped during ingest | Cancel, clean up, then exit | None | `main.IngestJobs.stop_all` | `test_shutdown_stops_a_running_ingest` | 4 | Done |
 | Unexpected server error | Log its type and place only | Something went wrong. Try again | `main.log_unexpected` | `test_key_never_in_errors_or_logs` | 4 | Done |
 | SSE event split across chunks | Wait for the rest, including split multi-byte characters | None | `sse.js` | `parses events split across chunks` | 5 | Done |
 | Server not running | Explain and offer retry | Could not reach the server. Check that it is running, then try again | `sse.js` | `explains that the server cannot be reached` | 5 | Done |
-| Second server started on the same database | Its startup cleanup removes the first server's unfinished analysis. Finished indexes are not affected | None; stated in the README | `vector_store.VectorStore.cleanup` | None | 7 | Not handled |
+| Second server started on the same database | It stops before touching anything. The lock is released by the operating system, even after a crash | In the server window: Another copy of this server is already running. Stop it first, or use that one | `vector_store.lock_database` | `test_only_one_server_per_database`, `test_startup_cleans_up_and_keeps_index` | 8 | Done |
 | Page not built yet | Explain how to build it. The API still works | The web page has not been built yet. In the frontend folder, run: npm install, then npm run build | `main.create_app` | `test_home_without_build` | 7 | Done |
 | Stream ends without `done` or `error` | Treat as a failure and offer retry | Connection lost. Try again | `useIngest.js`, `useChat.js` | `reports a stream that ends early` | 5, 6 | Done |
 | Question asked before indexing finishes | Message box and buttons are disabled | Analyze a repository to ask questions about it. Or: You can ask questions when the analysis finishes. | `App.vue` | `disables chat until indexing finishes` | 6 | Done |
 | Retry after a failed answer | Ask the same question in the same session, replacing the failed answer. Only the last question can be retried | The error, with "Try again" | `useChat.js` | `shows an error with a retry that keeps the session` | 6 | Done |
+| Failure that would only repeat, such as a missing key or a private repo | Show the message without "Try again" | The error alone | `chat.ChatError`, `ingestion.IngestionError`, `sse.js` | `test_errors_say_whether_retrying_helps`, `offers no retry when the same URL would fail again`, `offers no retry when the same question would fail again` | 8 | Done |
+| Groq says how long to wait | "Try again" stays off until the wait is over | The error, with the button turned off | `chat.ChatError`, `useChat.js` | `test_wait_time_reaches_the_browser`, `turns retry on when the wait is over` | 8 | Done |
 | New chat while an answer streams | Stop the answer, clear the chat, start a new session. Late text is ignored | None | `useChat.js` | `stops the running answer when a new chat starts` | 6 | Done |
 | Another repo analyzed | Clear the chat and start a new session. The same repo keeps its chat | None | `useChat.js` | `clears the chat when the repo changes, but not for the same repo` | 6 | Done |
 | Reader scrolls up during an answer | Stop following the text | None | `ChatThread.vue` | `follows the answer and its sources unless the reader scrolled up` | 6 | Done |

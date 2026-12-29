@@ -45,10 +45,10 @@ watch(
       <div v-if="exchange.state === 'failed'" class="error" role="alert">
         <p>{{ exchange.error }}</p>
         <button
-          v-if="exchange === last"
+          v-if="exchange === last && exchange.retry !== 'never'"
           type="button"
           class="secondary"
-          :disabled="disabled"
+          :disabled="disabled || exchange.retry === 'later'"
           @click="$emit('retry')"
         >
           Try again

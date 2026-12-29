@@ -7,6 +7,7 @@ export function useIngest() {
   // One entry per stage, in the order the server reports them.
   const steps = ref([])
   const error = ref('')
+  const canRetry = ref(true) // false if the same URL would only fail again
   // The last repo that finished. It stays usable if a later analysis fails.
   const repo = ref(null)
   const lastUrl = ref('')
@@ -25,12 +26,14 @@ export function useIngest() {
           repo.value = { ...data, name: repoName(url) }
           return
         } else if (event === 'error') {
-          throw new RequestError(data.message)
+          throw RequestError.fromEvent(data)
         }
       }
       throw new RequestError(CONNECTION_LOST) // ended without done or error
     } catch (problem) {
-      error.value = problem instanceof RequestError ? problem.message : CONNECTION_LOST
+      const failure = problem instanceof RequestError ? problem : new RequestError(CONNECTION_LOST)
+      error.value = failure.message
+      canRetry.value = failure.canRetry
     } finally {
       isRunning.value = false
     }
@@ -46,7 +49,7 @@ export function useIngest() {
     return analyze(lastUrl.value)
   }
 
-  return { isRunning, steps, error, repo, analyze, retry }
+  return { isRunning, steps, error, canRetry, repo, analyze, retry }
 }
 
 /** "https://github.com/owner/name.git/" -> "owner/name" */

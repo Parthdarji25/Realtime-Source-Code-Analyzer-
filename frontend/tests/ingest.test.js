@@ -84,9 +84,9 @@ it('ignores a second submit', async () => {
 it('shows an error with a retry that sends the same URL', async () => {
   const { fetch, live } = mockLiveFetch()
   await submit()
-  live[0].send('error', { message: 'Repository not found, or it is private' })
+  live[0].send('error', { message: 'Cloning failed. Try again', can_retry: true, wait_seconds: 0 })
   await settle()
-  expect(app.find('[role=alert]').text()).toContain('Repository not found, or it is private')
+  expect(app.find('[role=alert]').text()).toContain('Cloning failed')
   await button('Try again').trigger('click')
   await settle()
   expect(app.find('[role=alert]').exists()).toBe(false)
@@ -100,6 +100,22 @@ it('shows the message for a refused URL', async () => {
   mockFailedFetch(422, '{"detail":"Enter a public GitHub URL such as https://github.com/owner/repo"}')
   await submit('nonsense')
   expect(app.find('[role=alert]').text()).toContain('Enter a public GitHub URL')
+  expect(button('Try again')).toBeUndefined()
+})
+
+it('offers no retry when the same URL would fail again', async () => {
+  const { live } = mockLiveFetch()
+  await submit()
+  const message = 'Repository not found, or it is private'
+  live[0].send('error', { message, can_retry: false, wait_seconds: 0 })
+  await settle()
+  expect(app.find('[role=alert]').text()).toBe(message)
+  expect(button('Try again')).toBeUndefined()
+  // A different failure afterwards can be retried again.
+  await submit()
+  live[1].end()
+  await settle()
+  expect(button('Try again')).toBeDefined()
 })
 
 it('reports a stream that ends early', async () => {

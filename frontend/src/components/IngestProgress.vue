@@ -3,6 +3,7 @@ defineProps({
   steps: { type: Array, required: true },
   busy: { type: Boolean, default: false },
   error: { type: String, default: '' },
+  canRetry: { type: Boolean, default: true },
   repo: { type: Object, default: null },
 })
 defineEmits(['retry'])
@@ -39,12 +40,17 @@ const number = (value) => value.toLocaleString('en-US')
           <progress aria-label="Starting"></progress>
         </li>
       </ol>
-      <p class="hint">Keep this page open. Closing or refreshing it stops the analysis.</p>
+      <p class="hint">
+        Keep this page open. If you close or refresh it, the analysis stops; analyze the repository
+        again to continue.
+      </p>
     </template>
 
     <div v-if="error" class="error" role="alert">
       <p>{{ error }}</p>
-      <button type="button" class="secondary" @click="$emit('retry')">Try again</button>
+      <button v-if="canRetry" type="button" class="secondary" @click="$emit('retry')">
+        Try again
+      </button>
     </div>
 
     <dl v-if="repo && !busy" class="summary">

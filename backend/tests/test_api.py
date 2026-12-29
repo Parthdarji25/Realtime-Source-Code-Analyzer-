@@ -20,9 +20,9 @@ from starlette.testclient import TestClient
 from test_vector_store import REF, CountingEmbeddings, files, names
 
 from app import main
-from app.chat import ChatService
+from app.chat import ChatError, ChatService
 from app.ingestion import URL_HELP, IngestionError, clone_repo
-from app.vector_store import VectorStore, index_repository
+from app.vector_store import DatabaseInUse, VectorStore, index_repository
 
 URL = {"repo_url": REF.url}
 QUESTION = {"repo_id": REF.repo_id, "session_id": "s1", "message": "What is x0?"}
@@ -89,6 +89,10 @@ def parts(git_repo, settings, monkeypatch, tmp_path):
 def client(parts):
     with TestClient(parts.app) as client:
         yield client
+
+
+def failed(message, can_retry=True, wait=0):
+    return "error", {"message": message, "can_retry": can_retry, "wait_seconds": wait}
 
 
 def events_of(text):
@@ -201,18 +205,16 @@ def test_follow_up_memory_over_http(client, parts):
 
 def test_ingest_failure_is_an_error_event(client, monkeypatch):
     def fail(*args):
-        raise IngestionError("Repository not found, or it is private")
+        raise IngestionError("Repository not found, or it is private", can_retry=False)
 
     monkeypatch.setattr(main, "index_repository", fail)
     response = client.post("/chatbot", json=URL)
     assert response.status_code == 200
     assert events_of(response.text) == [
-        ("error", {"message": "Repository not found, or it is private"})
+        failed("Repository not found, or it is private", can_retry=False)
     ]
     # The repo was released, so trying again is possible.
-    assert events_of(client.post("/chatbot", json=URL).text)[0][1] != {
-        "message": main.ALREADY_RUNNING
-    }
+    assert events_of(client.post("/chatbot", json=URL).text) != [failed(main.ALREADY_RUNNING)]
 
 
 def test_mid_stream_error_event(client, parts):
@@ -221,7 +223,7 @@ def test_mid_stream_error_event(client, parts):
     events = events_of(client.post("/get", json=QUESTION).text)
     assert events == [
         ("token", {"text": "Half"}),
-        ("error", {"message": "The answer was interrupted. Try again"}),
+        failed("The answer was interrupted. Try again"),
     ]
     assert parts.chat.memory.get("s1", REF.repo_id) == []
 
@@ -242,7 +244,7 @@ def test_key_never_in_errors_or_logs(parts, monkeypatch, caplog):
         replies = [client.post("/chatbot", json=URL).text]
         monkeypatch.setattr(parts.store, "retrieve", explode)
         replies.append(client.post("/get", json=QUESTION).text)
-        assert [events_of(r) for r in replies] == [[("error", {"message": main.UNEXPECTED})]] * 2
+        assert [events_of(r) for r in replies] == [[failed(main.UNEXPECTED)]] * 2
     assert "Unexpected RuntimeError at" in caplog.text
     assert key not in caplog.text + "".join(replies)
 
@@ -253,6 +255,19 @@ def test_missing_key_over_http(parts):
     with TestClient(main.create_app(parts.settings, parts.store, chat, ("testserver",))) as client:
         ((name, data),) = events_of(client.post("/get", json=QUESTION).text)
     assert name == "error" and data["message"].startswith("GROQ_API_KEY is not set")
+    assert data["can_retry"] is False
+
+
+def test_wait_time_reaches_the_browser(client, parts, monkeypatch):
+    parts.index()
+
+    async def limited(*args):
+        raise ChatError("Groq's usage limit was reached. Try again after 21:40", wait=90.2)
+        yield
+
+    monkeypatch.setattr(parts.chat, "answer", limited)
+    events = events_of(client.post("/get", json=QUESTION).text)
+    assert events == [failed("Groq's usage limit was reached. Try again after 21:40", wait=91)]
 
 
 # --- Home page ---
@@ -359,7 +374,7 @@ def test_concurrent_ingest_rejected(parts):
         read_until(lines, "embed")
         same = {"repo_url": "https://github.com/DEMO/shop.git"}  # another spelling
         second = events_of(httpx.post(f"{url}/chatbot", json=same).text)
-        assert second == [("error", {"message": main.ALREADY_RUNNING})]
+        assert second == [failed(main.ALREADY_RUNNING)]
         read_until(lines, "event: done")  # the first one is not disturbed
         again = events_of(httpx.post(f"{url}/chatbot", json=URL).text)
         assert again[-1][0] == "done"
@@ -420,6 +435,9 @@ def test_startup_cleans_up_and_keeps_index(parts, settings):
     chat = ChatService(parts.settings, store, lambda n: parts.model)
     with TestClient(main.create_app(parts.settings, store, chat, ("testserver",))) as client:
         assert not leftover.exists()
+        with pytest.raises(DatabaseInUse):  # a second server stops before its cleanup
+            with TestClient(main.create_app(parts.settings, store)):
+                pass
         assert events_of(client.post("/get", json=QUESTION).text)[-1][0] == "done"
 
 

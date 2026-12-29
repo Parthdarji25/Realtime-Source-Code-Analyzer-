@@ -45,7 +45,8 @@ extract_chunks(folder, count_tokens)   -> ExtractResult(chunks, files, skipped);
 the clone is deleted here
 load_embedding_model()                 -> first use downloads the model (progress stage)
 VectorStore.build_index(chunks)        -> new collection, complete=false
-  | per batch: embed locally -> save -> progress event -> check for cancellation
+  | _saved_embeddings()                 -> copy unchanged chunks from earlier versions, even unfinished ones
+  | per batch of the rest: embed locally -> save -> progress event -> check for cancellation
                                        -> complete=true, then delete the old collection
   v
 IngestJobs releases the repo -> done or error event
@@ -87,8 +88,8 @@ useChat state: exchanges, isAnswering -> ChatThread.vue -> ChatMessage.vue
 | Route | Input | Before the stream | Stream |
 |---|---|---|---|
 | `GET /` | none | Built Vue app, or a "build the frontend first" message | none |
-| `POST /chatbot` | `{"repo_url"}` | 422 JSON for invalid input | `progress` {stage, message, current, total}, then `done` {repo_id, files, chunks, skipped} or `error` {message} |
-| `POST /get` | `{"repo_id", "session_id", "message"}` | 422 JSON for invalid input, 404 JSON for unknown repo | `token` {text}, then `sources` [{path, start_line, end_line}], then `done`; or `error` {message} |
+| `POST /chatbot` | `{"repo_url"}` | 422 JSON for invalid input | `progress` {stage, message, current, total}, then `done` {repo_id, files, chunks, skipped} or `error` {message, can_retry, wait_seconds} |
+| `POST /get` | `{"repo_id", "session_id", "message"}` | 422 JSON for invalid input, 404 JSON for unknown repo | `token` {text}, then `sources` [{path, start_line, end_line}], then `done`; or `error` {message, can_retry, wait_seconds} |
 
 Problems found after validation, such as a missing Groq key or an ingest already running, are sent as `error` events. The built app's own script and style files are served from `/assets`.
 
@@ -97,7 +98,7 @@ Problems found after validation, such as a missing Groq key or an ingest already
 1. **Our own loader on LangChain's `BaseLoader`.** The ready-made file loaders live in `langchain-community`, which LangChain describes as unmaintained. `BaseLoader` in `langchain-core` is the supported interface and lets us apply the skip rules.
 2. **No overlap between chunks.** LangChain finds a chunk's position by searching for its text. With overlap, repeated code can match too early and give wrong line numbers. Without overlap, only whitespace separates one chunk from the next, so the first match is the correct one. Cost: context at a boundary is not repeated.
 3. **One worker thread per ingest.** The worker owns the clone and the lock and cleans up both. A browser disconnect only sets a cancel flag, so cleanup cannot be interrupted.
-4. **The completion flag is the switch.** Search uses only the newest collection marked complete. If a build fails, its flag was never set and the old index stays in use. Leftover incomplete collections are removed at startup (`VectorStore.cleanup`) or at the next ingest of that repo. Startup also deletes folders that Chroma 1.5.9 leaves behind after a collection is deleted.
+4. **The completion flag is the switch.** Search uses only the newest collection marked complete. If a build fails, its flag was never set and the old index stays in use. Unfinished collections are never searched, but are kept so the next ingest of that repo can continue from them. Startup also deletes folders that Chroma 1.5.9 leaves behind after a collection is deleted.
 5. **`repo_id` is a hash of lowercase `owner/repo`.** It stays the same across commits, contains no path characters, and survives a restart.
 6. **We enforce the clone timeout ourselves.** GitPython's `kill_after_timeout` is not supported on Windows. We start Git through GitPython, watch the clock and the cancel flag, and stop the whole process tree.
 7. **FastAPI's built-in SSE support.** `fastapi.sse` works with POST and sends keep-alive comments, so no extra package is needed.
@@ -135,6 +136,9 @@ Problems found after validation, such as a missing Groq key or an ingest already
 32. **FastAPI serves only `frontend/dist`.** `GET /` returns `index.html`, and `/assets` returns the script and style files. The page comes with a Content Security Policy: a rule that makes the browser load and contact this server only. No other website can show the page inside its own.
 33. **Script files are always labelled as JavaScript.** Python reads file types from the Windows registry, which other programs can change, and browsers refuse scripts with the wrong label.
 34. **The prompt fixes the citation style.** In the first live test the model copied our internal excerpt markers into its answer. After the prompt was changed, the next live test had none. Model behavior cannot be guaranteed.
+35. **Unchanged chunks are never embedded twice.** The text of a chunk alone decides its embedding, so a build first looks up each text in the saved versions of the same repo and model. No extra hash is stored, so indexes made before this change can be reused too. Cost: old embeddings are read into memory during a build. In a test with 53 chunks, editing one file and moving another's code embedded 2 chunks.
+36. **One server per database.** `lock_database` takes an operating system lock on `backend/db/server.lock` before cleanup. The file staying behind is normal; only the lock counts.
+37. **Errors say whether trying again can help.** `can_retry` and `wait_seconds` are set where the cause is known, so the page never guesses from the message text. Requests refused with a 4xx status are not offered a retry.
 
 ## Groq limits and token budget
 

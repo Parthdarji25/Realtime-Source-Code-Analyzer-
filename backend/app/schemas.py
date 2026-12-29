@@ -65,3 +65,5 @@ class Source(BaseModel):
 
 class ErrorEvent(BaseModel):
     message: str
+    can_retry: bool = True
+    wait_seconds: int = 0  # before trying again

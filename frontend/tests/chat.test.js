@@ -165,6 +165,38 @@ it('shows an error with a retry that keeps the session', async () => {
   expect(app.find('[role=alert]').exists()).toBe(false)
 })
 
+it('offers no retry when the same question would fail again', async () => {
+  await analyze()
+  await ask('Why?')
+  live[1].send('error', { message: 'Groq rejected the API key', can_retry: false, wait_seconds: 0 })
+  await settle()
+  expect(app.find('[role=alert]').text()).toBe('Groq rejected the API key')
+  expect(button('Try again')).toBeUndefined()
+  await box().setValue('Another question')
+  expect(button('Send').element.disabled).toBe(false)
+})
+
+it('turns retry on when the wait is over', async () => {
+  await analyze()
+  await ask('Why?')
+  vi.useFakeTimers({ toFake: ['setTimeout'] })
+  try {
+    const message = "Groq's limit was reached. Try again shortly"
+    live[1].send('error', { message, can_retry: true, wait_seconds: 30 })
+    await vi.advanceTimersByTimeAsync(29_000)
+    expect(button('Try again').element.disabled).toBe(true)
+    await button('Try again').trigger('click')
+    expect(fetch).toHaveBeenCalledTimes(2)
+    await vi.advanceTimersByTimeAsync(2_000)
+    expect(button('Try again').element.disabled).toBe(false)
+  } finally {
+    vi.useRealTimers()
+  }
+  await button('Try again').trigger('click')
+  await settle()
+  expect(fetch).toHaveBeenCalledTimes(3)
+})
+
 it('reports a stream that ends early', async () => {
   await analyze()
   await ask('Why?')

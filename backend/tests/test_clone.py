@@ -93,6 +93,21 @@ def test_clone_network_failure(settings):
     assert message == "Could not reach GitHub. Check your connection and try again"
 
 
+def test_errors_say_whether_retrying_helps(git_repo, login_server, settings, tmp_path):
+    """git_repo has no commits; the last address refuses connections."""
+    with socket.create_server(("127.0.0.1", 0)) as server:
+        port = server.getsockname()[1]
+    cases = [
+        (git_repo.url, "file", False),
+        (login_server[0], "http", False),
+        (f"http://127.0.0.1:{port}/a/b", "http", True),
+    ]
+    for number, (url, protocol, can_retry) in enumerate(cases):
+        with pytest.raises(IngestionError) as caught:
+            clone_repo(url, tmp_path / f"clone{number}", settings, allowed_protocol=protocol)
+        assert caught.value.can_retry is can_retry, str(caught.value)
+
+
 def test_clone_timeout(hanging_url, settings):
     settings = settings.model_copy(update={"clone_timeout_seconds": 1})
     started = time.monotonic()

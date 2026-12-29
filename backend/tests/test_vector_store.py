@@ -14,7 +14,7 @@ from app.ingestion import (
     clone_repo,
     validate_repo_url,
 )
-from app.vector_store import VectorStore, index_repository
+from app.vector_store import DatabaseInUse, VectorStore, index_repository, lock_database
 
 REF = validate_repo_url("https://github.com/demo/shop")
 OTHER = validate_repo_url("https://github.com/demo/other")
@@ -144,7 +144,8 @@ def test_failed_rebuild_keeps_old_index(git_repo, make_store, index, settings, e
     assert str(caught.value) == f"{reason}. The previous index is still available"
     assert store.find_index(REF.repo_id) == first
     assert len(saved(store, first)) == 3
-    assert names(store) == [first.collection]
+    unfinished = [name for name in names(store) if name != first.collection]
+    assert len(unfinished) == (0 if reason.startswith("The disk") else 1)
     assert list(settings.repo_dir.iterdir()) == []
 
 
@@ -154,7 +155,7 @@ def test_first_build_failure_does_not_mention_old_index(git_repo, make_store, in
     with pytest.raises(IngestionError) as caught:
         index(REF, store)
     assert str(caught.value) == "Could not build the index. Try again"
-    assert names(store) == []
+    assert store.find_index(REF.repo_id) is None
 
 
 def test_database_full(git_repo, make_store, index, monkeypatch):
@@ -163,9 +164,11 @@ def test_database_full(git_repo, make_store, index, monkeypatch):
     def full(*args, **kwargs):
         raise RuntimeError("Error executing: (code: 13) database or disk is full")
 
-    monkeypatch.setattr(vector_store.Chroma, "add_documents", full)
+    monkeypatch.setattr(vector_store.chromadb.Collection, "add", full)
+    store = make_store()
     with pytest.raises(IngestionError, match="^The disk is full"):
-        index(REF, make_store())
+        index(REF, store)
+    assert names(store) == []  # gives the space back
 
 
 def test_cancel_stops_after_batch_and_leaves_index_incomplete(git_repo, make_store, index, settings):
@@ -186,6 +189,142 @@ def test_cancel_stops_after_batch_and_leaves_index_incomplete(git_repo, make_sto
     assert names(store) == [done.collection]
 
 
+def interrupt(index, store):
+    """Stop an analysis after its first batch, as closing the page does."""
+    cancel = threading.Event()
+    with pytest.raises(IngestionCancelled):
+        index(REF, store, lambda stage, *_: stage == "embed" and cancel.set(), cancel)
+
+
+def vectors(store, info):
+    data = store._client.get_collection(info.collection, embedding_function=None).get(
+        include=["documents", "embeddings"]
+    )
+    return {t: list(v) for t, v in zip(data["documents"], data["embeddings"], strict=True)}
+
+
+def test_interrupted_analysis_continues(git_repo, make_store, index):
+    git_repo.commit(files(7))
+    first = make_store()
+    interrupt(index, first)
+    first.close()
+
+    store, seen = make_store(), []
+    store.cleanup()  # a restart does not lose the finished part
+    done = index(REF, store, lambda *event: seen.append(event))
+    assert store.get_embeddings().embedded == [f"x{i} = {i}" for i in range(2, 7)]
+    assert ("unchanged", "Reusing 2 unchanged chunks", 1, 1) in seen
+    assert [e[2:] for e in seen if e[0] == "embed"] == [(4, 7), (6, 7), (7, 7)]
+    assert len(saved(store, done)) == 7
+    assert names(store) == [done.collection]
+
+
+def test_interrupted_twice_keeps_all_finished_work(git_repo, make_store, index):
+    git_repo.commit(files(6))
+    store = make_store()
+    interrupt(index, store)
+    interrupt(index, store)
+    assert len(names(store)) == 1  # the second includes the first
+    index(REF, store)
+    assert len(store.get_embeddings().embedded) == 6  # nothing was embedded twice
+
+
+def test_failed_build_continues(git_repo, make_store, index):
+    git_repo.commit(files(5))
+    with pytest.raises(IngestionError):
+        index(REF, make_store(CountingEmbeddings(embedded=[], fail_after=2)))
+    store = make_store()
+    index(REF, store)
+    assert len(store.get_embeddings().embedded) == 3
+
+
+def test_new_commit_embeds_only_changed_chunks(git_repo, make_store, index):
+    code = files(4)
+    git_repo.commit(code)
+    store = make_store()
+    index(REF, store)
+    store.get_embeddings().embedded.clear()
+
+    # One file changes, one goes, one moves down its file, and one is new.
+    code["f0.py"] = b"changed = 1\n"
+    del code["f1.py"]
+    code["f2.py"] = b"\n\n\n" + code["f2.py"]
+    code["new.py"] = b"new = 1\n"
+    git_repo.commit(code)
+    info = index(REF, store)
+    assert sorted(store.get_embeddings().embedded) == ["changed = 1", "new = 1"]
+    assert saved(store, info) == [
+        ("f0.py", "changed = 1"), ("f2.py", "x2 = 2"), ("f3.py", "x3 = 3"), ("new.py", "new = 1"),
+    ]
+    data = store._client.get_collection(info.collection, embedding_function=None).get()
+    line = {m["path"]: m["start_line"] for m in data["metadatas"]}
+    assert line["f2.py"] == 4 and line["f3.py"] == 1  # reused, but with today's lines
+
+
+def test_reused_index_equals_a_fresh_one(git_repo, make_store, index, tmp_path):
+    git_repo.commit(files(5))
+    store = make_store()
+    interrupt(index, store)
+    fresh = make_store(db_dir=tmp_path / "fresh")
+    reused, new = index(REF, store), index(REF, fresh)
+    assert saved(store, reused) == saved(fresh, new)
+    copied, original = vectors(store, reused), vectors(fresh, new)
+    assert copied.keys() == original.keys()
+    for text in copied:  # Chroma rounds in the seventh digit
+        assert copied[text] == pytest.approx(original[text], rel=1e-6)
+    found = [
+        [d.page_content for d in s.retrieve(REF.repo_id, "x3 = 3")] for s in (store, fresh)
+    ]
+    assert found[0] == found[1]
+
+
+def test_nothing_to_embed_does_not_load_the_model(git_repo, make_store, index, monkeypatch):
+    git_repo.commit(files(3))
+    store = make_store()
+    index(REF, store)
+    git_repo.commit({**files(3), "README.md": b"new"})
+    monkeypatch.setattr(store, "get_embeddings", lambda *_: pytest.fail("model was loaded"))
+    assert index(REF, store).chunks == 3
+
+
+def test_other_models_and_repos_are_not_reused(git_repo, make_store, index):
+    git_repo.commit(files(3))
+    index(REF, make_store())
+    store = make_store(CountingEmbeddings(size=4, embedded=[]), embedding_model="other/model")
+    index(REF, store)
+    assert len(store.get_embeddings().embedded) == 3
+    index(OTHER, store)
+    assert len(store.get_embeddings().embedded) == 6
+
+
+def test_damaged_unfinished_index_is_ignored(git_repo, make_store, index, monkeypatch):
+    git_repo.commit(files(4))
+    store = make_store()
+    interrupt(index, store)
+    store.get_embeddings().embedded.clear()
+
+    def broken(self, *args, **kwargs):
+        raise RuntimeError("damaged")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(vector_store.chromadb.Collection, "get", broken)
+        info = index(REF, store)
+    assert len(store.get_embeddings().embedded) == 4
+    assert len(saved(store, info)) == 4
+
+
+def test_only_one_server_per_database(settings):
+    with lock_database(settings):
+        with pytest.raises(DatabaseInUse, match="already running"):
+            with lock_database(settings):
+                pass
+        other = settings.model_copy(update={"db_dir": settings.db_dir / "other"})
+        with lock_database(other):
+            pass
+    with lock_database(settings):  # released, although the file still exists
+        assert (settings.db_dir / "server.lock").exists()
+
+
 def test_incomplete_index_ignored_after_restart(git_repo, make_store, index, settings):
     """A crash is copied by leaving an unfinished index and an old clone behind."""
     git_repo.commit(files(3, "old"))
@@ -203,7 +342,8 @@ def test_incomplete_index_ignored_after_restart(git_repo, make_store, index, set
     restarted = make_store()
     assert restarted.find_index(REF.repo_id) == good
     restarted.cleanup()
-    assert names(restarted) == [good.collection]
+    assert len(names(restarted)) == 2  # kept, to continue from
+    assert restarted.find_index(REF.repo_id) == good
     assert len(saved(restarted, good)) == 3
     assert not leftover.exists()
 
@@ -220,6 +360,14 @@ def test_crash_between_switch_and_delete(git_repo, make_store, index, monkeypatc
     assert store.find_index(REF.repo_id) == new
     store.cleanup()
     assert names(store) == [new.collection]
+
+
+def test_cleanup_removes_unfinished_index_of_another_model(git_repo, make_store, index):
+    git_repo.commit(files(4))
+    interrupt(index, make_store())
+    store = make_store(embedding_model="other/model")
+    store.cleanup()
+    assert names(store) == []
 
 
 def test_cleanup_removes_only_unused_folders(git_repo, make_store, index, settings):

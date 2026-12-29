@@ -58,7 +58,16 @@ Rewrite the user's last message as one question that can be understood without t
 
 
 class ChatError(Exception):
-    """A failure whose text is safe and useful to show to the user."""
+    """A failure whose text is safe and useful to show to the user.
+
+    `can_retry` is False when the same question would fail again until the user
+    changes something. `wait` is how many seconds to wait before trying again.
+    """
+
+    def __init__(self, message: str, can_retry: bool = True, wait: float = 0) -> None:
+        super().__init__(message)
+        self.can_retry = can_retry
+        self.wait = wait
 
 
 # --- Memory ----------------------------------------------------------------
@@ -151,7 +160,9 @@ def build_prompt(
 
 def create_groq_model(settings: Settings, max_tokens: int, base_url: str = GROQ_URL) -> BaseChatModel:
     if settings.groq_api_key is None:
-        raise ChatError("GROQ_API_KEY is not set. Add it to backend/.env and restart")
+        raise ChatError(
+            "GROQ_API_KEY is not set. Add it to backend/.env and restart", can_retry=False
+        )
     return ChatGroq(
         model=settings.groq_chat_model,
         api_key=settings.groq_api_key,
@@ -192,20 +203,23 @@ def _seconds_to_wait(error: Exception, attempt: int, model: BaseChatModel) -> fl
         wait = _retry_after(error)
         if wait is not None and wait > MAX_WAIT_SECONDS:
             raise ChatError(
-                f"Groq's usage limit was reached. Try again after {_clock_time(wait)}"
+                f"Groq's usage limit was reached. Try again after {_clock_time(wait)}", wait=wait
             ) from error
         if attempt == MAX_RETRIES:
-            raise ChatError("Groq's limit was reached. Try again shortly") from error
+            raise ChatError(
+                "Groq's limit was reached. Try again shortly", wait=wait or backoff
+            ) from error
         return backoff if wait is None else wait
     if status == 401:
-        raise ChatError("Groq rejected the API key") from error
+        raise ChatError("Groq rejected the API key", can_retry=False) from error
     if status == 413:
-        raise ChatError(TOO_LONG) from error
+        raise ChatError(TOO_LONG, can_retry=False) from error
     code = _error_code(error)
     if status == 404 or code in ("model_decommissioned", "model_not_found"):
         raise ChatError(
             f"The Groq model {getattr(model, 'model_name', '')} is not available. "
-            "Set GROQ_CHAT_MODEL to a current model and restart"
+            "Set GROQ_CHAT_MODEL to a current model and restart",
+            can_retry=False,
         ) from error
     # httpx errors can appear by themselves once a stream has opened.
     is_temporary = isinstance(error, (groq.APIError, httpx.TransportError))
@@ -348,5 +362,5 @@ def fit_budget(plan: Plan, budget: int, cost: Callable[[Plan], int]) -> Plan:
         elif len(plan.chunks) > 1:
             plan = replace(plan, chunks=plan.chunks[:-1])
         else:
-            raise ChatError(TOO_LONG)
+            raise ChatError(TOO_LONG, can_retry=False)
     return plan
